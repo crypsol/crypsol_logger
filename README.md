@@ -1,317 +1,172 @@
 # crypsol_logger
 
-Structured, production-grade async logger for Rust services — with **CloudWatch**, **HTTP push** (Loki / Elasticsearch / custom), **file**, and **console** backends.
+Structured, non-blocking logger for Rust services, with **console**, **file**, **HTTP push**
+(Grafana Loki, Elasticsearch/OpenSearch, any JSON endpoint) and **AWS CloudWatch** backends.
 
-## Features
-
-- Structured JSON logging with key-value fields
-- 4 backends: CloudWatch, HTTP push, local files, console
-- Automatic batching with configurable size & timeout
-- Loki, JSON, and NDJSON output formats
-- Basic Auth for authenticated endpoints (Grafana Cloud, etc.)
-- Custom labels for log aggregation
-- Thread-safe, high-performance design
-- Minimal configuration — just set env vars
-- Compile only what you use via feature flags
+`log!` never blocks the calling thread and never does I/O. It checks the level (one atomic load
+when the level is disabled), checks that the queue has room, formats the line and hands it to a
+bounded queue. A single background thread writes lines in order. HTTP and CloudWatch run on
+their own exporter threads, so a slow endpoint cannot slow down your service or your file logs.
+No Tokio runtime is required to log.
 
 ## Installation
 
-Add to your `Cargo.toml`:
-
 ```toml
-# Default: console + file logging
-crypsol_logger = "0.3.5"
+# Default: console + file
+crypsol_logger = "0.4"
 
-# Console only (fastest compile)
-crypsol_logger = { version = "0.3.5", default-features = false, features = ["console"] }
+# Console only
+crypsol_logger = { version = "0.4", default-features = false, features = ["console"] }
 
-# With CloudWatch
-crypsol_logger = { version = "0.3.5", features = ["cloudwatch"] }
+# HTTP push (Loki, Elasticsearch, ...)
+crypsol_logger = { version = "0.4", features = ["http"] }
 
-# With HTTP push (Loki, Elasticsearch, etc.)
-crypsol_logger = { version = "0.3.5", features = ["http"] }
-
-# Everything
-crypsol_logger = { version = "0.3.5", features = ["console", "file", "cloudwatch", "http"] }
+# CloudWatch
+crypsol_logger = { version = "0.4", features = ["cloudwatch"] }
 ```
 
-The `Level` enum is re-exported, so there's no need to add the `log` crate separately.
+| Feature | Default | Pulls in |
+|---|---|---|
+| `console` | yes | none |
+| `file` | yes | none |
+| `http` | no | `reqwest`, `base64`, `tokio` (exporter thread only) |
+| `cloudwatch` | no | `aws-config`, `aws-sdk-cloudwatchlogs`, `tokio` (exporter thread only) |
 
-### Feature Flags
-
-| Feature | Default | Pulls in | Description |
-|---------|---------|----------|-------------|
-| `console` | Yes | — | Colored stdout logging |
-| `file` | Yes | — | Local file logging with retention |
-| `cloudwatch` | No | `aws-config`, `aws-sdk-cloudwatchlogs` | AWS CloudWatch Logs |
-| `http` | No | `reqwest`, `base64` | HTTP push (Loki, Elasticsearch, custom) |
-
-> **Note:** Backends are checked at runtime via env vars (`LOG_TO_FILE`, `LOG_TO_HTTP`, etc.).
-> Enabling a feature compiles the backend code; the env var activates it.
-> If no env var is set, logs go to console (stdout) by default.
+`Level` is re-exported; you do not need the `log` crate.
 
 ## Usage
 
 ```rust
-use crypsol_logger::{Level, log};
+use std::time::Duration;
+use crypsol_logger::{Level, log, log_custom, logs};
 
-log!(Level::Info, "This is an info message");
-log!(Level::Error, "This is an error message");
-log!(Level::Debug, "Debugging information");
+fn main() {
+    logs::initialize_logs();                       // once, after loading .env
+
+    log!(Level::Info, "Server started");
+    log!(Level::Info, "User {} logged in", user_id; "ip" => ip, "role" => role);
+    log!(Level::Error, "Query failed"; "component" => "Db", "error" =>? err); // =>? uses Debug
+    log_custom!(Level::Info, "Payments", "charge created"; "tx" => tx_id);
+
+    // ... run the service ...
+
+    let stats = logs::shutdown_logs(Duration::from_secs(5)); // write what is queued, then stop
+    if stats.dropped > 0 { eprintln!("{} log lines dropped", stats.dropped); }
+}
 ```
 
-Attach structured key-value fields with `;` separator:
+Structured calls produce one JSON object per line (quotes and newlines are escaped):
+
+```
+[2026-12-13 20:08:35.811] INFO - {"ip":"10.0.0.1","message":"User 42 logged in","role":"admin"}
+```
+
+Disabled levels do not evaluate the message or the field expressions.
+
+### Runtime level changes
 
 ```rust
-log!(Level::Info, "User {} logged in", user_id; "ip" => ip_addr, "role" => role);
-log!(Level::Error, "payment failed"; "order_id" => order_id, "amount" => amount);
-
-// Use `=> ?` to format values using the Debug trait (Option, Result, structs, etc.)
-log!(Level::Error, "query failed"; "component" => "DB", "error" => ? db_error);
+logs::set_filter("warn,my_service=debug")?;   // RUST_LOG syntax, no restart
 ```
 
-Produces JSON:
+Expose it behind an authenticated admin endpoint if you need to turn on debug logging in
+production temporarily.
 
-```json
-{"message":"User 42 logged in","ip":"10.0.0.1","role":"admin"}
-```
+### Monitoring the logger
 
-Custom log stream:
+`logs::stats()` returns `LogStats { accepted, written, dropped, failed }`:
+`dropped` counts lines refused because the queue was full; `failed` counts lines a backend could
+not write or deliver. When lines are lost the writer also logs one summary line per second.
 
-```rust
-log_custom!(Level::Info, "Payments", "charge created"; "tx" => tx_hash, "total" => total);
-```
+## Configuration
 
-## Environment Variables
+All settings are environment variables, read once by `initialize_logs()`.
 
-### Log Level (`RUST_LOG`)
+### Level
 
-Standard [`env_logger`](https://docs.rs/env_logger) filter. Call `initialize_logs()` once at startup (after `dotenv`).
+`RUST_LOG` with `env_logger` syntax, including per-crate filters, e.g. `info,sqlx=warn`.
+Unset or invalid: errors only. Applies to `log!`/`log_custom!` and to dependencies that use the
+`log` crate; their records go through the same pipeline and format, with a `target` field.
 
-| Value | Effect |
-|-------|--------|
-| `Error` | Only `Level::Error` |
-| `Warn` | Warn + Error |
-| `Info` | Info + Warn + Error |
-| `Debug` | Debug + Info + Warn + Error |
-| `Trace` | All levels (`Trace` included) |
+### Backend selection (first enabled wins: CloudWatch, HTTP, file, console)
 
-Also filters third-party crates that use the `log` crate (e.g. `clickhouse`). Example: `RUST_LOG=Warn` hides Info noise from dependencies and from `log!`.
+| Variable | Default | |
+|---|---|---|
+| `LOG_TO_CLOUDWATCH` | `false` | needs feature `cloudwatch` |
+| `LOG_TO_HTTP` | `false` | needs feature `http` |
+| `LOG_TO_FILE` | `false` | needs feature `file` |
+| `LOG_GROUP` | `default` | service name: file directory, Loki `job`, CloudWatch group (`AWS_LOG_GROUP` still accepted) |
+| `LOG_SHOW_LOCATION` | `false` | append `(File: ..., Line: ...)` |
 
-### Backend Selection
+### Pipeline
 
-Backends are checked in order: CloudWatch > HTTP > File > Console.
-The first enabled backend wins.
+| Variable | Default | |
+|---|---|---|
+| `LOG_QUEUE_CAPACITY` | `16384` | lines buffered before new lines are dropped |
+| `LOG_FLUSH_INTERVAL_MS` | `100` | console/file flush interval; also the maximum delay before a line is written |
 
-| Variable | Default | Description |
-|----------|---------|-------------|
-| `LOG_TO_CLOUDWATCH` | `false` | Push logs to AWS CloudWatch (requires `cloudwatch` feature) |
-| `LOG_TO_HTTP` | `false` | Push logs via HTTP (requires `http` feature) |
-| `LOG_TO_FILE` | `false` | Write logs to local disk files (requires `file` feature) |
-| `LOG_SHOW_LOCATION` | `false` | Include `file:line` in output |
-| `LOG_GROUP` | `default` | Service identifier (Loki job / CloudWatch group / file dir) |
+### File backend
 
-> `AWS_LOG_GROUP` is still supported as a fallback for backward compatibility.
+Files: `{LOG_FILE_DIR}/{LOG_GROUP}/{YYYY-MM-DD}-{stream}.log`, and `{YYYY-MM-DD}-{stream}.{n}.log`
+after size rotation. Streams: `Server_Error_Responses` (Error), `Client_Error_Responses` (Warn),
+`Informational_Responses` (Info, Debug, Trace), or the `log_custom!` name.
 
-> If none are enabled, logs print to console (stdout).
+| Variable | Default | |
+|---|---|---|
+| `LOG_FILE_DIR` | `logs` | |
+| `LOG_MAX_FILE_MB` | `256` | rotate a file at this size |
+| `LOG_RETENTION_DAYS` | `30` | delete closed files older than this |
+| `LOG_RETENTION_SIZE_MB` | `512` | above this total, delete the oldest closed files... |
+| `LOG_DELETE_BATCH_MB` | `100` | ...until this much was freed |
+| `LOG_CLEANUP_INTERVAL_SECS` | `600` | how often retention runs |
 
-### CloudWatch Backend
+Retention only deletes files this logger created (`YYYY-MM-DD-*.log`) in its own
+`{LOG_FILE_DIR}/{LOG_GROUP}` directory, and never a file that is currently open.
 
-Requires `features = ["cloudwatch"]` and `LOG_TO_CLOUDWATCH=true`.
+### HTTP backend
 
-| Variable | Default | Required |
-|----------|---------|----------|
-| `CLOUDWATCH_AWS_ACCESS_KEY` | — | Yes |
-| `CLOUDWATCH_AWS_SECRET_KEY` | — | Yes |
-| `CLOUDWATCH_AWS_REGION` | `us-east-1` | Yes |
-| `LOG_GROUP` | `default` | Yes |
-| `LOG_BATCH_SIZE` | `10` | — |
-| `BATCH_TIMEOUT` | `5` (secs) | — |
+| Variable | Default | |
+|---|---|---|
+| `LOG_HTTP_ENDPOINT` | `http://localhost:3100/loki/api/v1/push` | |
+| `LOG_HTTP_FORMAT` | `loki` | `loki`, `json`, `ndjson`, `es_bulk` (Elasticsearch/OpenSearch `_bulk` with action lines) |
+| `LOG_HTTP_BATCH_SIZE` | `256` | lines per request |
+| `LOG_HTTP_BATCH_INTERVAL_MS` | `1000` | send a partial batch after this long (`LOG_HTTP_TIMEOUT_SECS` still accepted) |
+| `LOG_HTTP_LABELS` | | `key1=val1,key2=val2`, added to every entry |
+| `LOG_HTTP_AUTH_USER` / `LOG_HTTP_AUTH_TOKEN` | | Basic auth; use an `https` endpoint (a warning is printed otherwise) |
 
-### HTTP Push Backend
+Batches are sent one at a time, up to 3 attempts on network errors, 429 and 5xx. Error reports
+contain only the HTTP status, never the response body.
 
-Requires `features = ["http"]` and `LOG_TO_HTTP=true`.
+### CloudWatch backend
 
-| Variable | Default | Required |
-|----------|---------|----------|
-| `LOG_HTTP_ENDPOINT` | `http://localhost:3100/loki/api/v1/push` | Yes |
-| `LOG_HTTP_FORMAT` | `loki` | — |
-| `LOG_HTTP_BATCH_SIZE` | `10` | — |
-| `LOG_HTTP_TIMEOUT_SECS` | `5` | — |
-| `LOG_HTTP_LABELS` | — | — |
-| `LOG_HTTP_AUTH_USER` | — | — |
-| `LOG_HTTP_AUTH_TOKEN` | — | — |
+| Variable | Default | |
+|---|---|---|
+| `CLOUDWATCH_AWS_ACCESS_KEY` / `CLOUDWATCH_AWS_SECRET_KEY` | | required; without them logs go to the console |
+| `CLOUDWATCH_AWS_REGION` | `us-east-1` | |
+| `LOG_BATCH_SIZE` | `256` | events per request |
+| `BATCH_TIMEOUT` | `1` (seconds) | send a partial batch after this long |
 
-**Supported formats:**
+## Delivery semantics
 
-| Format | Compatible With | Example Endpoint |
-|--------|----------------|------------------|
-| `loki` | Grafana Loki | `http://loki:3100/loki/api/v1/push` |
-| `json` | Custom APIs, Logstash | `http://logserver:8080/logs` |
-| `ndjson` | Elasticsearch, OpenSearch | `http://es:9200/logs/_bulk` |
-
-**Custom labels** (optional): `LOG_HTTP_LABELS=env=production,service=my-api`
-
-**Basic Auth** (optional): Set `LOG_HTTP_AUTH_USER` and `LOG_HTTP_AUTH_TOKEN` to enable
-`Authorization: Basic` header on every request. Required for Grafana Cloud and any
-authenticated Loki/Elasticsearch endpoint.
-
-### File Backend
-
-Enabled by default (part of `file` feature). Activate with `LOG_TO_FILE=true`.
-
-| Variable | Default | Description |
-|----------|---------|-------------|
-| `LOG_FILE_DIR` | `logs` | Directory path for log files |
-| `LOG_RETENTION_DAYS` | `30` | Days to keep log files |
-| `LOG_RETENTION_SIZE_MB` | `512` | Max total size before cleanup |
-| `LOG_DELETE_BATCH_MB` | `100` | Amount deleted when limit is hit |
-
-## Quick Start Examples
-
-### Console only (no env vars needed)
-```toml
-crypsol_logger = "0.3.5"
-```
-```rust
-crypsol_logger::logs::initialize_logs();
-log!(Level::Info, "running in console mode");
-```
-
-### Loki (local)
-```toml
-crypsol_logger = { version = "0.3.5", features = ["http"] }
-```
-```env
-LOG_TO_HTTP=true
-LOG_HTTP_ENDPOINT=http://localhost:3100/loki/api/v1/push
-LOG_HTTP_FORMAT=loki
-LOG_GROUP=my_service
-```
-
-### Grafana Cloud (Loki)
-```toml
-crypsol_logger = { version = "0.3.5", features = ["http"] }
-```
-```env
-LOG_TO_HTTP=true
-LOG_HTTP_ENDPOINT=https://logs-prod-XXX.grafana.net/loki/api/v1/push
-LOG_HTTP_FORMAT=loki
-LOG_GROUP=my_service
-LOG_HTTP_AUTH_USER=123456
-LOG_HTTP_AUTH_TOKEN=glc_eyJ...
-```
-
-### Elasticsearch
-```toml
-crypsol_logger = { version = "0.3.5", features = ["http"] }
-```
-```env
-LOG_TO_HTTP=true
-LOG_HTTP_ENDPOINT=http://elasticsearch:9200/logs/_bulk
-LOG_HTTP_FORMAT=ndjson
-LOG_GROUP=my_service
-```
-
-### CloudWatch
-```toml
-crypsol_logger = { version = "0.3.5", features = ["cloudwatch"] }
-```
-```env
-LOG_TO_CLOUDWATCH=true
-CLOUDWATCH_AWS_ACCESS_KEY=AKIA...
-CLOUDWATCH_AWS_SECRET_KEY=JdOT...
-CLOUDWATCH_AWS_REGION=us-east-1
-LOG_GROUP=my_service
-```
-
-### Local File
-```toml
-crypsol_logger = "0.3.5"
-```
-```env
-LOG_TO_FILE=true
-LOG_FILE_DIR=logs
-LOG_GROUP=my_service
-```
+- Lines from one thread are written in the order they were logged.
+- Nothing blocks the caller: when the queue is full, new lines are dropped and counted.
+- File and console output are flushed every `LOG_FLUSH_INTERVAL_MS`; a crash can lose at most
+  that window plus what is queued. Call `shutdown_logs` on a clean exit.
+- HTTP and CloudWatch are at-most-once after 3 attempts. Use a durable journal or outbox, not a
+  logger, for audit or business events that must never be lost.
 
 ## Migrating from 0.3.x
 
-Default features changed. If you were using CloudWatch or HTTP backends, add the required feature:
-
-```diff
-# CloudWatch users
--crypsol_logger = "0.3"
-+crypsol_logger = { version = "0.3.5", features = ["cloudwatch"] }
-
-# Loki / Elasticsearch users
--crypsol_logger = "0.3"
-+crypsol_logger = { version = "0.3.5", features = ["http"] }
-```
-
-If you were only using console or file logging, just update the version:
-
-```diff
--crypsol_logger = "0.3"
-+crypsol_logger = "0.3.5"
-```
-
-No code changes required in any case — only `Cargo.toml`.
-
-## Runtime Requirements
-
-This crate relies on Tokio for all async backends (CloudWatch, HTTP, File).
-The `log!` and `log_custom!` macros call `tokio::spawn` internally, so the
-calling code must be running inside a Tokio runtime. In practice this means
-your binary needs `#[tokio::main]` or an equivalent runtime handle.
-
-The console fallback (when no backend is enabled) does not require Tokio.
-
-## Reliability and Delivery
-
-All backends operate on an **at-most-once** delivery model. A log entry is
-formatted and dispatched to a bounded async channel; if the backend fails
-to deliver it, the entry is lost.
-
-Per-backend failure behavior:
-
-**CloudWatch** retries on AWS `ThrottlingException` (up to 3 attempts with
-exponential backoff) and once on `InvalidSequenceTokenException`. Other
-errors are logged to stderr and the entry is dropped. If the initial
-credential verification fails at startup, all subsequent CloudWatch log
-calls return immediately without sending.
-
-**HTTP** (Loki, Elasticsearch, custom) does not retry. Non-2xx responses
-and network errors are printed to stderr and the batch is discarded.
-
-**File** returns IO errors to the caller, but the macros discard those
-errors internally, so a disk-full or permission-denied condition results
-in silent loss.
-
-**Console** writes to stdout synchronously and does not go through the
-async channel.
-
-Ordering is preserved within a single log stream and batch, but concurrent
-batches may arrive out of order at the backend.
-
-## Operational Limits
-
-Both CloudWatch and HTTP backends buffer log entries through a bounded
-Tokio MPSC channel with a fixed capacity of **1000 entries**. If the
-backend cannot keep up with the emission rate, the channel fills and
-subsequent `log!` calls will await until space opens up. This means
-sustained logging pressure with a slow or unreachable backend can
-introduce latency into your application's async tasks.
-
-Batch size and flush timeout are tunable per backend via environment
-variables (see above). Larger batches reduce network calls at the cost
-of higher per-flush latency and memory usage. Smaller batches provide
-more frequent delivery but increase overhead.
-
-For high-throughput services (above 1k logs/sec), consider increasing
-`LOG_HTTP_BATCH_SIZE` / `LOG_BATCH_SIZE` and adjusting the timeout to
-match your latency tolerance.
+- Code using `log!`, `log_custom!` and `initialize_logs()` compiles unchanged.
+- Add `logs::shutdown_logs(Duration::from_secs(5))` at the end of `main` so the last lines are written.
+- Callers no longer need `tokio` or `chrono` for the macros; remove them if they were only there for logging.
+- `initialize_logs()` can be called more than once and no longer panics when another `log` backend exists.
+- Dependency logs (`log` crate) now use this logger's format and backend instead of `env_logger` on stderr.
+- Debug and Trace lines go to `Informational_Responses` (they were filed under `Server_Error_Responses`).
+- Removed public internals: `logs::write_log_to_file`, `logs::cleanup_logs`, `logs::custom_cloudwatch_log`,
+  `logs::queue_http_log`, the `http_backend` module.
+- Defaults changed: HTTP and CloudWatch batches 256 lines / 1 s (were 10 lines / 5 s).
 
 ## License
 
-MIT &copy; 2025 [Crypsol](https://crypsol.tech/)
+MIT

@@ -1,245 +1,181 @@
-#[cfg(any(feature = "cloudwatch", feature = "file", feature = "http"))]
-use once_cell::sync::Lazy;
-use std::env;
-use std::error;
+//! Public API. Everything from 0.3.x that callers used is kept with the same signatures;
+//! 0.4 adds [`shutdown_logs`], [`set_filter`] and [`stats`].
 
-#[cfg(feature = "cloudwatch")]
-use once_cell::sync::OnceCell;
-#[cfg(feature = "cloudwatch")]
-use std::collections::HashMap;
-#[cfg(feature = "cloudwatch")]
-use std::sync::Arc;
-#[cfg(feature = "file")]
-use std::sync::atomic::{AtomicU64, Ordering};
-#[cfg(feature = "cloudwatch")]
-use tokio::sync::RwLock;
+use std::sync::OnceLock;
+use std::time::Duration;
 
-#[cfg(feature = "cloudwatch")]
-use aws_config::{Region, SdkConfig};
-#[cfg(feature = "cloudwatch")]
-use aws_sdk_cloudwatchlogs::config::{Credentials, SharedCredentialsProvider};
-#[cfg(feature = "cloudwatch")]
-use aws_sdk_cloudwatchlogs::operation::put_log_events::PutLogEventsError;
-#[cfg(feature = "cloudwatch")]
-use aws_sdk_cloudwatchlogs::{Client as CloudWatchLogsClient, types::InputLogEvent};
-
-#[cfg(any(feature = "cloudwatch", feature = "file"))]
-use chrono::Utc;
 use colored::{ColoredString, Colorize};
-use env_logger::Builder;
-use log::Level;
-#[cfg(feature = "cloudwatch")]
-use tokio::time::{Duration, sleep};
+use log::{Level, Log, Metadata, Record};
 
-#[cfg(feature = "cloudwatch")]
-/// This static cache keeps track of whether a log group exists, avoiding repeated Describe calls.
-static GROUP_EXISTS_CACHE: Lazy<RwLock<HashMap<String, bool>>> =
-    Lazy::new(|| RwLock::new(HashMap::new()));
+use crate::config::{Backend, Settings, flag};
+use crate::{filter, pipeline};
 
-#[cfg(feature = "cloudwatch")]
-/// This static cache keeps track of whether a particular log stream exists, avoiding repeated Describe calls.
-static STREAM_EXISTS_CACHE: Lazy<RwLock<HashMap<String, bool>>> =
-    Lazy::new(|| RwLock::new(HashMap::new()));
+pub use crate::pipeline::LogStats;
 
-#[cfg(feature = "cloudwatch")]
-/// A static map of log-stream keys to their latest sequence tokens, allowing for proper CloudWatch log event ordering.
-static NEXT_SEQUENCE_TOKENS: Lazy<RwLock<HashMap<String, Option<String>>>> =
-    Lazy::new(|| RwLock::new(HashMap::new()));
+static SETTINGS: OnceLock<Settings> = OnceLock::new();
 
-#[cfg(feature = "cloudwatch")]
-/// Indicates whether logging to AWS CloudWatch is enabled.
-static LOG_TO_CLOUDWATCH: Lazy<bool> = Lazy::new(|| {
-    env::var("LOG_TO_CLOUDWATCH")
-        .map(|val| val.to_lowercase() == "true")
-        .unwrap_or(false)
-});
+fn backend() -> Backend {
+    SETTINGS
+        .get()
+        .map_or_else(|| Settings::from_env().backend, |s| s.backend)
+}
 
-#[cfg(feature = "cloudwatch")]
 pub fn is_log_to_cloudwatch_enabled() -> bool {
-    *LOG_TO_CLOUDWATCH
+    backend() == Backend::CloudWatch
 }
 
-#[cfg(not(feature = "cloudwatch"))]
-pub fn is_log_to_cloudwatch_enabled() -> bool {
-    false
-}
-
-#[cfg(feature = "file")]
-static LOG_TO_FILE: Lazy<bool> = Lazy::new(|| {
-    env::var("LOG_TO_FILE")
-        .map(|val| val.to_lowercase() == "true")
-        .unwrap_or(false)
-});
-
-#[cfg(feature = "file")]
-static LOG_FILE_DIR: Lazy<String> =
-    Lazy::new(|| env::var("LOG_FILE_DIR").unwrap_or_else(|_| "logs".to_string()));
-
-#[cfg(feature = "file")]
-pub fn is_log_to_file_enabled() -> bool {
-    *LOG_TO_FILE
-}
-
-#[cfg(not(feature = "file"))]
-pub fn is_log_to_file_enabled() -> bool {
-    false
-}
-
-#[cfg(feature = "http")]
-static LOG_TO_HTTP: Lazy<bool> = Lazy::new(|| {
-    env::var("LOG_TO_HTTP")
-        .map(|val| val.to_lowercase() == "true")
-        .unwrap_or(false)
-});
-
-#[cfg(feature = "http")]
 pub fn is_log_to_http_enabled() -> bool {
-    *LOG_TO_HTTP
+    backend() == Backend::Http
 }
 
-#[cfg(not(feature = "http"))]
-pub fn is_log_to_http_enabled() -> bool {
-    false
+pub fn is_log_to_file_enabled() -> bool {
+    backend() == Backend::File
 }
 
-#[cfg(feature = "file")]
 pub fn log_file_dir() -> &'static str {
-    LOG_FILE_DIR.as_str()
+    static DIR: OnceLock<String> = OnceLock::new();
+    DIR.get_or_init(|| std::env::var("LOG_FILE_DIR").unwrap_or_else(|_| "logs".to_owned()))
 }
 
-/// Helper to check if log location info should be included. This reads
-/// the `LOG_SHOW_LOCATION` environment variable on each call, so tests
-/// can modify it at runtime.
+/// Reads `LOG_SHOW_LOCATION` on every call (kept for compatibility). The writer itself reads
+/// it once at initialisation.
 pub fn is_log_location_enabled() -> bool {
-    env::var("LOG_SHOW_LOCATION")
-        .map(|val| val.to_lowercase() == "true")
-        .unwrap_or(false)
+    flag("LOG_SHOW_LOCATION")
 }
 
-/// Returns whether `level` is enabled for `target` under the active `RUST_LOG` filter.
-///
-/// Call after [`initialize_logs`]. Uses the same rules as the `log` crate /
-/// `env_logger` (`Error` < `Warn` < `Info` < `Debug` < `Trace`).
+/// Whether `level` is enabled for `target` under the active filter (`RUST_LOG` or the last
+/// [`set_filter`]). Levels above the maximum cost one relaxed atomic load.
 #[inline]
 pub fn is_level_enabled(level: Level, target: &str) -> bool {
-    if level > log::max_level() {
-        return false;
+    filter::enabled(level, target)
+}
+
+/// Starts the logger: reads settings once, installs the `RUST_LOG` filter, starts the writer
+/// thread, routes `log` crate records from dependencies through the same pipeline, and installs
+/// a panic hook. Calling it again is harmless. No Tokio runtime is required.
+pub fn initialize_logs() {
+    let settings = SETTINGS.get_or_init(Settings::from_env).clone();
+    filter::install_from_env();
+    if !pipeline::start(settings) {
+        return;
     }
-    let metadata = log::Metadata::builder().level(level).target(target).build();
-    log::logger().enabled(&metadata)
+    // Fails only if the application installed another `log` backend; ours still serves log!.
+    let _ = log::set_logger(&BRIDGE);
+    install_panic_hook();
 }
 
-#[cfg(feature = "cloudwatch")]
-static BATCH_SIZE: Lazy<usize> = Lazy::new(|| {
-    env::var("LOG_BATCH_SIZE")
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(10)
-});
-
-#[cfg(feature = "cloudwatch")]
-static BATCH_TIMEOUT: Lazy<std::time::Duration> = Lazy::new(|| {
-    env::var("BATCH_TIMEOUT")
-        .ok()
-        .and_then(|s| s.parse::<u64>().ok())
-        .map(std::time::Duration::from_secs)
-        .unwrap_or(std::time::Duration::from_secs(5))
-});
-
-#[cfg(feature = "file")]
-static LOG_RETENTION_DAYS: Lazy<u64> = Lazy::new(|| {
-    env::var("LOG_RETENTION_DAYS")
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(30)
-});
-
-#[cfg(feature = "file")]
-static LOG_RETENTION_SIZE_MB: Lazy<u64> = Lazy::new(|| {
-    env::var("LOG_RETENTION_SIZE_MB")
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(512)
-});
-
-#[cfg(feature = "file")]
-static LOG_DELETE_BATCH_MB: Lazy<u64> = Lazy::new(|| {
-    env::var("LOG_DELETE_BATCH_MB")
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(100)
-});
-
-#[cfg(feature = "file")]
-static FILE_WRITE_COUNT: AtomicU64 = AtomicU64::new(0);
-
-#[cfg(feature = "cloudwatch")]
-struct BatchLogItem {
-    group: String,
-    stream: String,
-    event: InputLogEvent,
+/// Writes everything still queued and stops the writer, waiting at most `timeout`.
+/// Call once at the very end of `main`, after the server and background tasks stopped.
+pub fn shutdown_logs(timeout: Duration) -> LogStats {
+    pipeline::shutdown(timeout)
 }
 
-#[cfg(feature = "cloudwatch")]
-static LOG_BATCH_SENDER: Lazy<tokio::sync::mpsc::Sender<BatchLogItem>> = Lazy::new(|| {
-    let (tx, rx) = tokio::sync::mpsc::channel::<BatchLogItem>(1000);
-    tokio::spawn(async move {
-        process_log_batches(rx).await;
-    });
-    tx
-});
+/// Replaces the filter at runtime without a restart, using `RUST_LOG` syntax,
+/// e.g. `set_filter("warn,my_service=debug")`.
+pub fn set_filter(spec: &str) -> Result<(), String> {
+    filter::set(spec)
+}
 
-#[cfg(feature = "cloudwatch")]
-static GLOBAL_CLIENT: Lazy<Arc<CloudWatchLogsClient>> = Lazy::new(|| {
-    let region_str = env::var("CLOUDWATCH_AWS_REGION").unwrap_or_else(|_| "us-east-1".to_string());
-    let region = Region::new(region_str);
+/// Counters for monitoring: accepted, written, dropped (queue full) and failed (backend).
+pub fn stats() -> LogStats {
+    pipeline::stats()
+}
 
-    let access_key =
-        env::var("CLOUDWATCH_AWS_ACCESS_KEY").unwrap_or_else(|_| "MISSING_KEY".to_string());
-    let secret_key =
-        env::var("CLOUDWATCH_AWS_SECRET_KEY").unwrap_or_else(|_| "MISSING_SECRET".to_string());
+#[doc(hidden)]
+#[inline]
+pub fn __has_capacity() -> bool {
+    pipeline::has_capacity()
+}
 
-    let credentials = Credentials::new(access_key, secret_key, None, None, "default");
-    let creds_provider = SharedCredentialsProvider::new(credentials);
+#[doc(hidden)]
+pub fn __submit(
+    level: Level,
+    stream: Option<String>,
+    message: String,
+    file: &'static str,
+    line: u32,
+) {
+    pipeline::submit(level, stream, message, file, line);
+}
 
-    let config = SdkConfig::builder()
-        .region(region)
-        .credentials_provider(creds_provider)
-        .build();
+/// Log streams. The names are part of file names and CloudWatch/Loki labels.
+pub enum LogStream {
+    ServerErrorResponses,
+    ClientErrorResponses,
+    RedirectionResponses,
+    SuccessfulResponses,
+    InformationalResponses,
+    UnknownOrUnassigned,
+    Custom(String),
+}
 
-    Arc::new(CloudWatchLogsClient::new(&config))
-});
+impl LogStream {
+    pub fn as_str_pub(&self) -> &str {
+        match self {
+            LogStream::ServerErrorResponses => "Server_Error_Responses",
+            LogStream::ClientErrorResponses => "Client_Error_Responses",
+            LogStream::RedirectionResponses => "Redirection_Responses",
+            LogStream::SuccessfulResponses => "Successful_Responses",
+            LogStream::InformationalResponses => "Informational_Responses",
+            LogStream::UnknownOrUnassigned => "Unknown_Or_Unassigned",
+            LogStream::Custom(s) => s,
+        }
+    }
 
-#[cfg(feature = "cloudwatch")]
-static CREDENTIAL_CHECK: OnceCell<Result<(), Error>> = OnceCell::new();
+    pub fn from_string(stream_name: String) -> Self {
+        match stream_name.as_str() {
+            "Server_Error_Responses" => LogStream::ServerErrorResponses,
+            "Client_Error_Responses" => LogStream::ClientErrorResponses,
+            "Redirection_Responses" => LogStream::RedirectionResponses,
+            "Successful_Responses" => LogStream::SuccessfulResponses,
+            "Informational_Responses" => LogStream::InformationalResponses,
+            "Unknown_Or_Unassigned" => LogStream::UnknownOrUnassigned,
+            _ => LogStream::Custom(stream_name),
+        }
+    }
 
-#[cfg(feature = "cloudwatch")]
-async fn verify_cloudwatch_credentials(
-    client: &CloudWatchLogsClient,
-    group: &str,
-) -> Result<(), Error> {
-    match client
-        .describe_log_groups()
-        .log_group_name_prefix(group)
-        .limit(1)
-        .send()
-        .await
-    {
-        Ok(_) => Ok(()),
-        Err(e) => {
-            let msg = format!("{e:?}");
-            if msg.contains("AccessDenied") {
-                log::error!("CloudWatch access denied — check IAM permissions for CloudWatch Logs");
-                Err(Error::InvalidCredentials)
-            } else {
-                log::error!("Failed to verify CloudWatch credentials: {msg}");
-                Err(Error::AwsConfig(msg))
-            }
+    /// Debug and Trace go to the informational stream (0.3.x filed them under server errors).
+    pub fn from_level(level: &Level) -> LogStream {
+        match level {
+            Level::Error => LogStream::ServerErrorResponses,
+            Level::Warn => LogStream::ClientErrorResponses,
+            Level::Info | Level::Debug | Level::Trace => LogStream::InformationalResponses,
         }
     }
 }
 
-/// Custom error type for log-related failures, such as missing environment variables or AWS configuration issues.
+/// `LEVEL - message`, plus `(File: f, Line: n)` when `LOG_SHOW_LOCATION=true`.
+pub fn format_log_entry(level: Level, message: &str, file: &str, line: u32) -> String {
+    if is_log_location_enabled() {
+        format!("{level} - {message} (File: {file}, Line: {line})")
+    } else {
+        format!("{level} - {message}")
+    }
+}
+
+/// Combines `message` and `fields` into a compact JSON object (newlines and quotes escaped).
+pub fn build_structured_message(
+    message: &str,
+    mut fields: serde_json::Map<String, serde_json::Value>,
+) -> String {
+    fields.insert(
+        "message".into(),
+        serde_json::Value::String(message.to_owned()),
+    );
+    serde_json::Value::Object(fields).to_string()
+}
+
+pub fn colored_level(level: Level) -> ColoredString {
+    match level {
+        Level::Error => "ERROR".red().bold(),
+        Level::Warn => "WARN".yellow().bold(),
+        Level::Info => "INFO".green().bold(),
+        Level::Debug => "DEBUG".blue().bold(),
+        Level::Trace => "TRACE".magenta().bold(),
+    }
+}
+
+/// Error type kept for API compatibility.
 #[derive(Debug)]
 pub enum Error {
     EnvVarMissing(String),
@@ -257,660 +193,68 @@ impl std::fmt::Display for Error {
     }
 }
 
-impl error::Error for Error {}
+impl std::error::Error for Error {}
 
-#[cfg(feature = "cloudwatch")]
-async fn retry_on_throttling<F, Fut, T>(mut op: F) -> Result<T, Error>
-where
-    F: FnMut() -> Fut,
-    Fut: std::future::Future<Output = Result<T, Error>>,
-{
-    let mut delay = Duration::from_millis(100);
-    for _ in 0..3 {
-        match op().await {
-            Ok(v) => return Ok(v),
-            Err(Error::AwsConfig(msg)) if msg.contains("Throttling") => {
-                sleep(delay).await;
-                delay *= 2;
-            }
-            Err(e) => return Err(e),
+/// Routes `log::info!` and friends from dependencies into the same pipeline and format.
+struct Bridge;
+
+static BRIDGE: Bridge = Bridge;
+
+impl Log for Bridge {
+    fn enabled(&self, metadata: &Metadata<'_>) -> bool {
+        filter::enabled(metadata.level(), metadata.target())
+    }
+
+    fn log(&self, record: &Record<'_>) {
+        // Records from the logger's own threads (e.g. the HTTP client while exporting) would
+        // feed back into the exporter.
+        if pipeline::is_logger_thread()
+            || !self.enabled(record.metadata())
+            || !pipeline::has_capacity()
+        {
+            return;
         }
-    }
-    op().await
-}
-
-/// Represents different categories of log streams. This enum is used for mapping log levels or custom stream names
-/// to appropriate CloudWatch log streams. Each variant holds a string representation used for naming the log streams.
-pub enum LogStream {
-    ServerErrorResponses,
-    ClientErrorResponses,
-    RedirectionResponses,
-    SuccessfulResponses,
-    InformationalResponses,
-    UnknownOrUnassigned,
-    Custom(String),
-}
-
-impl LogStream {
-    /// Returns the base string for each stream variant. Public so that
-    /// other modules (e.g. `http_backend`) can read the stream name.
-    pub fn as_str_pub(&self) -> &str {
-        self.as_str()
-    }
-
-    fn as_str(&self) -> &str {
-        match *self {
-            LogStream::ServerErrorResponses => "Server_Error_Responses",
-            LogStream::ClientErrorResponses => "Client_Error_Responses",
-            LogStream::RedirectionResponses => "Redirection_Responses",
-            LogStream::SuccessfulResponses => "Successful_Responses",
-            LogStream::InformationalResponses => "Informational_Responses",
-            LogStream::UnknownOrUnassigned => "Unknown_Or_Unassigned",
-            LogStream::Custom(ref s) => s,
-        }
-    }
-
-    /// Construct a `LogStream` from a given string. If the string matches any predefined variant,
-    /// it returns that variant; otherwise, it returns a `Custom` variant.
-    pub fn from_string(stream_name: String) -> Self {
-        match stream_name.as_str() {
-            "Server_Error_Responses" => LogStream::ServerErrorResponses,
-            "Client_Error_Responses" => LogStream::ClientErrorResponses,
-            "Redirection_Responses" => LogStream::RedirectionResponses,
-            "Successful_Responses" => LogStream::SuccessfulResponses,
-            "Informational_Responses" => LogStream::InformationalResponses,
-            "Unknown_Or_Unassigned" => LogStream::UnknownOrUnassigned,
-            _ => LogStream::Custom(stream_name),
-        }
-    }
-
-    #[cfg(any(feature = "cloudwatch", feature = "file"))]
-    fn with_date(&self) -> String {
-        let current_date = Utc::now().format("%Y-%m-%d").to_string();
-        format!("{}-{}", current_date, self.as_str())
-    }
-
-    /// Maps a Rust `log::Level` to one of our log stream variants.
-    pub fn from_level(level: &Level) -> LogStream {
-        match level {
-            Level::Error => LogStream::ServerErrorResponses,
-            Level::Warn => LogStream::ClientErrorResponses,
-            Level::Info => LogStream::InformationalResponses,
-            Level::Debug => LogStream::ServerErrorResponses,
-            Level::Trace => LogStream::ServerErrorResponses,
-        }
-    }
-}
-
-/// Formats a log entry without any timestamp prefix.
-/// This helper is used by both CloudWatch and file logging
-/// so that CloudWatch messages remain timestamp-free while
-/// file logs can optionally prepend a timestamp.
-pub fn format_log_entry(level: Level, message: &str, file: &str, line: u32) -> String {
-    if is_log_location_enabled() {
-        format!("{level} - {message} (File: {file}, Line: {line})")
-    } else {
-        format!("{level} - {message}")
-    }
-}
-
-/// Combines `message` and `fields` into a compact JSON string.
-pub fn build_structured_message(
-    message: &str,
-    mut fields: serde_json::Map<String, serde_json::Value>,
-) -> String {
-    fields.insert(
-        "message".into(),
-        serde_json::Value::String(message.to_string()),
-    );
-    serde_json::Value::Object(fields).to_string()
-}
-
-/// Returns a colored representation of the log level for pretty output.
-pub fn colored_level(level: Level) -> ColoredString {
-    match level {
-        Level::Error => "ERROR".red().bold(),
-        Level::Warn => "WARN".yellow().bold(),
-        Level::Info => "INFO".green().bold(),
-        Level::Debug => "DEBUG".blue().bold(),
-        Level::Trace => "TRACE".magenta().bold(),
-    }
-}
-
-#[cfg(feature = "cloudwatch")]
-pub async fn custom_cloudwatch_log(
-    level: Level,
-    message: &str,
-    log_stream: LogStream,
-    file: &str,
-    line: u32,
-) -> Result<(), Error> {
-    let log_group_name = env::var("LOG_GROUP")
-        .or_else(|_| env::var("AWS_LOG_GROUP"))
-        .map_err(|_| Error::EnvVarMissing("LOG_GROUP".to_string()))?;
-
-    // Build the final stream name (typically daily-based)
-    let log_stream_name = log_stream.with_date();
-
-    // Construct the full message including file and line info
-    let msg_str = format_log_entry(level, message, file, line);
-
-    // Get the globally shared client
-    let client = GLOBAL_CLIENT.clone();
-
-    // Verify AWS credentials and permissions once
-    if CREDENTIAL_CHECK.get().is_none() {
-        let result = verify_cloudwatch_credentials(&client, &log_group_name).await;
-        let _ = CREDENTIAL_CHECK.set(result);
-    }
-    if let Some(Err(_)) = CREDENTIAL_CHECK.get() {
-        return Err(Error::InvalidCredentials);
-    }
-
-    log::debug!("Logging to CloudWatch group '{log_group_name}', stream '{log_stream_name}'");
-
-    // Ensure that the log group and stream exist before logging
-    if let Err(e) = ensure_log_stream_exists(&client, &log_group_name, &log_stream_name).await {
-        log::error!(
-            "Failed to ensure log stream '{log_stream_name}' in group '{log_group_name}': {e}"
+        let mut fields = serde_json::Map::new();
+        fields.insert(
+            "target".into(),
+            serde_json::Value::String(record.target().to_owned()),
         );
-        return Err(e);
+        let message = build_structured_message(&record.args().to_string(), fields);
+        pipeline::submit(
+            record.level(),
+            None,
+            message,
+            record.file_static().unwrap_or("unknown"),
+            record.line().unwrap_or(0),
+        );
     }
 
-    // Build a single log event with current timestamp
-    let log_event = InputLogEvent::builder()
-        .message(msg_str)
-        .timestamp(Utc::now().timestamp_millis())
-        .build()
-        .expect("Failed to build log event");
-
-    // Queue the log event for batching.
-    let batch_item = BatchLogItem {
-        group: log_group_name,
-        stream: log_stream_name,
-        event: log_event,
-    };
-
-    if let Err(e) = LOG_BATCH_SENDER.send(batch_item).await {
-        log::error!("Failed to enqueue log batch: {e}");
-        return Err(Error::AwsConfig(e.to_string()));
-    }
-
-    Ok(())
+    fn flush(&self) {}
 }
 
-#[cfg(feature = "file")]
-pub async fn write_log_to_file(
-    level: Level,
-    message: &str,
-    log_stream: LogStream,
-    file: &str,
-    line: u32,
-) -> Result<(), std::io::Error> {
-    use std::path::PathBuf;
-    use tokio::fs::{OpenOptions, create_dir_all};
-    use tokio::io::AsyncWriteExt;
-
-    let group = env::var("LOG_GROUP")
-        .or_else(|_| env::var("AWS_LOG_GROUP"))
-        .unwrap_or_else(|_| "default".to_string());
-    let stream_name = log_stream.with_date();
-
-    let mut path = PathBuf::from(log_file_dir());
-    path.push(&group);
-    create_dir_all(&path).await?;
-    path.push(format!("{stream_name}.log"));
-
-    let mut fh = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)
-        .await?;
-
-    let ts = Utc::now().format("%Y-%m-%d %H:%M:%S%.3f");
-    let entry_content = format_log_entry(level, message, file, line);
-    let entry = format!("[{ts}] {entry_content}\n");
-    fh.write_all(entry.as_bytes()).await?;
-    fh.flush().await?;
-    if FILE_WRITE_COUNT
-        .fetch_add(1, Ordering::Relaxed)
-        .is_multiple_of(100)
-    {
-        let _ = cleanup_logs().await;
-    }
-    Ok(())
-}
-
-#[cfg(feature = "cloudwatch")]
-async fn put_log_events_batch_with_retry(
-    client: &CloudWatchLogsClient,
-    group: &str,
-    stream: &str,
-    events: Vec<InputLogEvent>,
-) -> Result<(), Box<dyn error::Error + Send + Sync>> {
-    let key = format!("{group}::{stream}");
-
-    // Retrieve any stored sequence token for this log stream
-    let token_opt = {
-        let map = NEXT_SEQUENCE_TOKENS.read().await;
-        map.get(&key).cloned().unwrap_or(None)
-    };
-
-    let mut attempt_count = 1;
-    match put_log_events_once(client, group, stream, token_opt, events.clone()).await {
-        Ok(new_tok) => {
-            update_sequence_token(key, new_tok).await;
-            log::debug!("Log batch sent successfully in {attempt_count} attempt(s)");
-            Ok(())
+fn install_panic_hook() {
+    std::panic::set_hook(Box::new(|info| {
+        let location = info.location().map_or_else(
+            || "unknown location".to_owned(),
+            |l| format!("{}:{}", l.file(), l.line()),
+        );
+        let payload = info
+            .payload()
+            .downcast_ref::<&str>()
+            .map(|s| (*s).to_owned())
+            .or_else(|| info.payload().downcast_ref::<String>().cloned())
+            .unwrap_or_else(|| "non-string panic payload".to_owned());
+        eprintln!("PANIC at {location}: {payload}");
+        if !pipeline::is_logger_thread() {
+            let mut fields = serde_json::Map::new();
+            fields.insert("location".into(), serde_json::Value::String(location));
+            pipeline::submit(
+                Level::Error,
+                None,
+                build_structured_message(&format!("panic: {payload}"), fields),
+                file!(),
+                line!(),
+            );
         }
-        Err(e) => {
-            // If there's an invalid sequence token error, fetch the latest token and retry once
-            if let Some(PutLogEventsError::InvalidSequenceTokenException(_)) =
-                e.downcast_ref::<PutLogEventsError>()
-            {
-                attempt_count += 1;
-                log::debug!(
-                    "Invalid sequence token detected for {group}/{stream}, fetching latest token"
-                );
-                let fresh = fetch_latest_stream_token(client, group, stream).await;
-                match put_log_events_once(client, group, stream, fresh.clone(), events).await {
-                    Ok(new_tok2) => {
-                        update_sequence_token(format!("{group}::{stream}"), new_tok2).await;
-                        log::debug!("Log batch sent successfully in {attempt_count} attempt(s)");
-                        Ok(())
-                    }
-                    Err(e2) => {
-                        log::error!("Retry after InvalidSequenceTokenException failed: {e2}");
-                        Err(e2)
-                    }
-                }
-            } else {
-                log::error!("Failed to send log batch: {e}");
-                Err(e)
-            }
-        }
-    }
-}
-
-#[cfg(feature = "cloudwatch")]
-async fn put_log_events_once(
-    client: &CloudWatchLogsClient,
-    group: &str,
-    stream: &str,
-    sequence_token: Option<String>,
-    events: Vec<InputLogEvent>,
-) -> Result<Option<String>, Box<dyn error::Error + Send + Sync>> {
-    let mut req = client
-        .put_log_events()
-        .log_group_name(group)
-        .log_stream_name(stream);
-
-    if let Some(tok) = sequence_token {
-        req = req.sequence_token(tok);
-    }
-
-    for ev in events {
-        req = req.log_events(ev);
-    }
-
-    let resp = req.send().await?;
-    let next_tok = resp.next_sequence_token().map(|s| s.to_string());
-    Ok(next_tok)
-}
-
-#[cfg(feature = "cloudwatch")]
-async fn fetch_latest_stream_token(
-    client: &CloudWatchLogsClient,
-    group: &str,
-    stream: &str,
-) -> Option<String> {
-    if let Ok(resp) = client
-        .describe_log_streams()
-        .log_group_name(group)
-        .log_stream_name_prefix(stream)
-        .send()
-        .await
-    {
-        for s in resp.log_streams() {
-            if let Some(name) = s.log_stream_name()
-                && name == stream
-            {
-                return s.upload_sequence_token().map(|st| st.to_string());
-            }
-        }
-    }
-    None
-}
-
-#[cfg(feature = "cloudwatch")]
-async fn update_sequence_token(key: String, new_tok: Option<String>) {
-    let mut map = NEXT_SEQUENCE_TOKENS.write().await;
-    map.insert(key, new_tok);
-}
-
-#[cfg(feature = "cloudwatch")]
-async fn ensure_log_stream_exists(
-    client: &CloudWatchLogsClient,
-    group: &str,
-    stream: &str,
-) -> Result<(), Error> {
-    // Make sure the log group exists first
-    ensure_log_group_exists(client, group).await?;
-
-    let key = format!("{group}::{stream}");
-
-    // Check cache for stream existence
-    {
-        let read_map = STREAM_EXISTS_CACHE.read().await;
-        if let Some(already_exists) = read_map.get(&key)
-            && *already_exists
-        {
-            log::debug!("Log stream '{stream}' already exists in group '{group}' (cache)");
-            return Ok(());
-        }
-    }
-
-    // Not in cache; describe to see if it exists
-    let resp = retry_on_throttling(|| async {
-        client
-            .describe_log_streams()
-            .log_group_name(group)
-            .log_stream_name_prefix(stream)
-            .send()
-            .await
-            .map_err(|e| Error::AwsConfig(format!("{e:?}")))
-    })
-    .await?;
-
-    let found = resp
-        .log_streams()
-        .iter()
-        .any(|s| s.log_stream_name().map(|n| n == stream).unwrap_or(false));
-
-    // Create if not found
-    if !found {
-        log::debug!("Creating log stream '{stream}' in group '{group}'");
-        if let Err(e) = retry_on_throttling(|| async {
-            client
-                .create_log_stream()
-                .log_group_name(group)
-                .log_stream_name(stream)
-                .send()
-                .await
-                .map_err(|e| Error::AwsConfig(format!("{e:?}")))
-        })
-        .await
-        {
-            let msg = format!("{e:?}");
-            if msg.contains("ResourceAlreadyExists") {
-                log::debug!("Log stream '{stream}' already exists according to AWS");
-            } else {
-                return Err(Error::AwsConfig(msg));
-            }
-        }
-    }
-
-    // Update cache
-    {
-        let mut write_map = STREAM_EXISTS_CACHE.write().await;
-        write_map.insert(key, true);
-    }
-
-    log::debug!("Log stream '{stream}' verified in group '{group}'");
-
-    Ok(())
-}
-
-#[cfg(feature = "cloudwatch")]
-async fn ensure_log_group_exists(client: &CloudWatchLogsClient, group: &str) -> Result<(), Error> {
-    // Check group cache first
-    {
-        let read_map = GROUP_EXISTS_CACHE.read().await;
-        if let Some(already) = read_map.get(group)
-            && *already
-        {
-            log::debug!("Log group '{group}' already exists (cache)");
-            return Ok(());
-        }
-    }
-
-    // If not in cache, describe
-    let resp = retry_on_throttling(|| async {
-        client
-            .describe_log_groups()
-            .log_group_name_prefix(group)
-            .send()
-            .await
-            .map_err(|e| Error::AwsConfig(format!("{e:?}")))
-    })
-    .await?;
-
-    let found = resp
-        .log_groups()
-        .iter()
-        .any(|g| g.log_group_name().map(|n| n == group).unwrap_or(false));
-
-    // If not found, create the group
-    if !found {
-        log::debug!("Creating log group '{group}'");
-        if let Err(e) = retry_on_throttling(|| async {
-            client
-                .create_log_group()
-                .log_group_name(group)
-                .send()
-                .await
-                .map_err(|e| Error::AwsConfig(format!("{e:?}")))
-        })
-        .await
-        {
-            let msg = format!("{e:?}");
-            if msg.contains("ResourceAlreadyExists") {
-                log::debug!("Log group '{group}' already exists according to AWS");
-            } else {
-                return Err(Error::AwsConfig(msg));
-            }
-        }
-    }
-
-    // Update group cache
-    {
-        let mut write_map = GROUP_EXISTS_CACHE.write().await;
-        write_map.insert(group.to_string(), true);
-    }
-
-    log::debug!("Log group '{group}' verified");
-
-    Ok(())
-}
-
-#[cfg(feature = "cloudwatch")]
-async fn process_log_batches(mut rx: tokio::sync::mpsc::Receiver<BatchLogItem>) {
-    use std::collections::HashMap;
-    use tokio::time;
-    let mut batches: HashMap<(String, String), Vec<InputLogEvent>> = HashMap::new();
-    let mut interval = time::interval(*BATCH_TIMEOUT);
-    loop {
-        tokio::select! {
-            maybe_item = rx.recv() => {
-                if let Some(item) = maybe_item {
-                    let key = (item.group, item.stream);
-                    batches.entry(key.clone()).or_default().push(item.event);
-                    // If the batch size for this key reaches the threshold, flush immediately.
-                    if let Some(events) = batches.get(&key)
-                        && events.len() >= *BATCH_SIZE
-                    {
-                        let events_to_send = batches.remove(&key).unwrap();
-                        let client = GLOBAL_CLIENT.clone();
-                        tokio::spawn(async move {
-                            let _ = put_log_events_batch_with_retry(&client, &key.0, &key.1, events_to_send).await;
-                        });
-                    }
-                } else {
-                    // Channel closed, flush remaining batches.
-                    break;
-                }
-            },
-            _ = interval.tick() => {
-                // On timeout tick, flush all non-empty batches.
-                for (key, events) in batches.drain() {
-                    if !events.is_empty() {
-                        let client = GLOBAL_CLIENT.clone();
-                        tokio::spawn(async move {
-                            let _ = put_log_events_batch_with_retry(&client, &key.0, &key.1, events).await;
-                        });
-                    }
-                }
-            },
-        }
-    }
-}
-
-#[cfg(feature = "file")]
-pub async fn cleanup_logs() -> Result<(), std::io::Error> {
-    use std::path::PathBuf;
-    use tokio::fs;
-    use tokio::fs::read_dir;
-
-    let root = PathBuf::from(log_file_dir());
-    if fs::metadata(&root).await.is_err() {
-        return Ok(());
-    }
-
-    // Collect all log files with their modification time and size
-    let mut to_visit = vec![root];
-    let mut files: Vec<(PathBuf, std::time::SystemTime, u64)> = Vec::new();
-    while let Some(dir) = to_visit.pop() {
-        let mut entries = match read_dir(&dir).await {
-            Ok(e) => e,
-            Err(_) => continue,
-        };
-        while let Some(entry) = entries.next_entry().await? {
-            let path = entry.path();
-            let ty = entry.file_type().await?;
-            if ty.is_dir() {
-                to_visit.push(path);
-            } else if ty.is_file()
-                && let Ok(meta) = entry.metadata().await
-            {
-                let modified = meta.modified().unwrap_or(std::time::SystemTime::UNIX_EPOCH);
-                files.push((path, modified, meta.len()));
-            }
-        }
-    }
-
-    let retention_duration = std::time::Duration::from_secs(*LOG_RETENTION_DAYS * 24 * 60 * 60);
-    let now = std::time::SystemTime::now();
-    let mut kept: Vec<(PathBuf, std::time::SystemTime, u64)> = Vec::new();
-
-    for (p, m, s) in files {
-        if now.duration_since(m).unwrap_or_default() > retention_duration {
-            let _ = fs::remove_file(p).await;
-        } else {
-            kept.push((p, m, s));
-        }
-    }
-
-    // Sort by modification time ascending for size-based cleanup
-    kept.sort_by_key(|(_, m, _)| *m);
-    let mut total_size: u64 = kept.iter().map(|(_, _, s)| *s).sum();
-    let max_bytes = *LOG_RETENTION_SIZE_MB * 1024 * 1024;
-    let delete_bytes = *LOG_DELETE_BATCH_MB * 1024 * 1024;
-    if total_size > max_bytes {
-        let mut removed: u64 = 0;
-        for (p, _m, s) in kept {
-            if removed >= delete_bytes {
-                break;
-            }
-            if fs::remove_file(&p).await.is_ok() {
-                removed += s;
-                total_size = total_size.saturating_sub(s);
-            }
-        }
-    }
-
-    Ok(())
-}
-
-/// Initializes logs by setting up env_logger and installing a custom panic hook. The panic hook logs
-/// panic info to stderr, including file and line number, which aids in debugging.
-pub fn initialize_logs() {
-    Builder::from_default_env().init();
-
-    std::panic::set_hook(Box::new(|panic_info| {
-        let location = panic_info.location().unwrap();
-        let panic_message = if let Some(s) = panic_info.payload().downcast_ref::<&str>() {
-            format!(
-                "Panic in file '{}' at line {}: {}",
-                location.file(),
-                location.line(),
-                s
-            )
-        } else if let Some(s) = panic_info.payload().downcast_ref::<String>() {
-            format!(
-                "Panic in file '{}' at line {}: {}",
-                location.file(),
-                location.line(),
-                s
-            )
-        } else {
-            format!(
-                "Panic occurred in file '{}' at line {}. The panic message is not a string.",
-                location.file(),
-                location.line()
-            )
-        };
-
-        eprintln!("PANIC => {panic_message}");
     }));
-}
-
-// Stubs for disabled features — the runtime checks (is_log_to_*_enabled)
-// already return false, but these must exist so macro-expanded code links.
-
-#[cfg(not(feature = "cloudwatch"))]
-pub async fn custom_cloudwatch_log(
-    _level: Level,
-    _message: &str,
-    _log_stream: LogStream,
-    _file: &str,
-    _line: u32,
-) -> Result<(), Error> {
-    Ok(())
-}
-
-#[cfg(not(feature = "file"))]
-pub async fn write_log_to_file(
-    _level: Level,
-    _message: &str,
-    _log_stream: LogStream,
-    _file: &str,
-    _line: u32,
-) -> Result<(), std::io::Error> {
-    Ok(())
-}
-
-#[cfg(not(feature = "file"))]
-pub async fn cleanup_logs() -> Result<(), std::io::Error> {
-    Ok(())
-}
-
-#[cfg(feature = "http")]
-pub async fn queue_http_log(
-    level: Level,
-    message: &str,
-    log_stream: LogStream,
-    file: &str,
-    line: u32,
-) {
-    crate::http_backend::queue_http_log(level, message, log_stream, file, line).await;
-}
-
-#[cfg(not(feature = "http"))]
-pub async fn queue_http_log(
-    _level: Level,
-    _message: &str,
-    _log_stream: LogStream,
-    _file: &str,
-    _line: u32,
-) {
 }

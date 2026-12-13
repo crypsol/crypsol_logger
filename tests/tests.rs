@@ -94,8 +94,8 @@ fn test_is_level_enabled_respects_max_level() {
     log::set_max_level(previous);
 }
 
-#[tokio::test]
-async fn test_log_macro_structured_arm() {
+#[test]
+fn test_log_macro_structured_arm() {
     unsafe { std::env::remove_var("LOG_TO_CLOUDWATCH") };
     unsafe { std::env::remove_var("LOG_TO_FILE") };
     unsafe { std::env::remove_var("LOG_SHOW_LOCATION") };
@@ -105,8 +105,8 @@ async fn test_log_macro_structured_arm() {
     log!(Level::Info, "connection from {}", ip; "user_id" => uid, "ip" => ip);
 }
 
-#[tokio::test]
-async fn test_log_custom_macro_structured_arm() {
+#[test]
+fn test_log_custom_macro_structured_arm() {
     unsafe { std::env::remove_var("LOG_TO_CLOUDWATCH") };
     unsafe { std::env::remove_var("LOG_TO_FILE") };
     unsafe { std::env::remove_var("LOG_SHOW_LOCATION") };

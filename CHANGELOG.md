@@ -2,6 +2,42 @@
 
 All notable changes to `crypsol_logger` will be documented in this file.
 
+## [0.4.0] - 2026-12-13
+
+### Changed
+- Non-blocking pipeline: `log!` checks the level, checks queue space, formats, and hands the line
+  to a bounded queue. One writer thread writes in order. No task is spawned per line and the
+  caller never blocks or does I/O. Measured in a 1 KiB JSON HTTP service with an access line
+  per request: saturated throughput with file logging went from 32.1k to 55.9k req/s, p50 from
+  100 us to 54 us.
+- File backend keeps one buffered handle per stream, flushes every `LOG_FLUSH_INTERVAL_MS`,
+  rotates by date and by `LOG_MAX_FILE_MB`, and runs retention on a timer.
+- HTTP and CloudWatch export run on their own threads with bounded queues, sequential batches
+  and bounded retries.
+- Dependencies' `log` records use this logger's pipeline and format (replaces `env_logger`).
+- No Tokio runtime or `chrono` dependency needed in calling code.
+- Debug and Trace lines go to `Informational_Responses`.
+- HTTP/CloudWatch batch defaults: 256 lines / 1 s.
+
+### Added
+- `logs::shutdown_logs(timeout)`, `logs::set_filter(spec)`, `logs::stats()` (`LogStats`).
+- `LOG_QUEUE_CAPACITY`, `LOG_FLUSH_INTERVAL_MS`, `LOG_MAX_FILE_MB`, `LOG_CLEANUP_INTERVAL_SECS`,
+  `LOG_HTTP_BATCH_INTERVAL_MS`, and `LOG_HTTP_FORMAT=es_bulk`.
+
+### Fixed
+- Retention could delete any file under `LOG_FILE_DIR`, including other services' and active
+  logs; it now deletes only this logger's closed files in its own directory.
+- `log_custom!` stream names could escape the log directory (`../`); they are sanitised.
+- Lines could be reordered, and were lost at exit; ordering is now preserved and
+  `shutdown_logs` drains the queue.
+- HTTP error output could include response bodies; only the status is printed now.
+- `initialize_logs()` panicked when called twice or when another `log` backend was installed.
+- Panic hook no longer unwraps the panic location.
+
+### Removed
+- Public internals `write_log_to_file`, `cleanup_logs`, `custom_cloudwatch_log`, `queue_http_log`
+  and the `http_backend` module.
+
 ## [0.3.6] - 2026-08-06
 
 ### Fixed
