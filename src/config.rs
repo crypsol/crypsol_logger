@@ -20,6 +20,7 @@ pub struct Settings {
     pub group: String,
     pub show_location: bool,
     pub queue_capacity: usize,
+    pub max_message_bytes: usize,
     pub flush_interval: Duration,
     pub file_dir: PathBuf,
     pub max_file_bytes: u64,
@@ -27,6 +28,7 @@ pub struct Settings {
     pub retention_bytes: u64,
     pub delete_batch_bytes: u64,
     pub cleanup_interval: Duration,
+    pub max_open_streams: usize,
 }
 
 pub fn flag(name: &str) -> bool {
@@ -73,6 +75,9 @@ impl Settings {
             queue_capacity: usize::try_from(number("LOG_QUEUE_CAPACITY", 16_384))
                 .unwrap_or(16_384)
                 .max(16),
+            max_message_bytes: usize::try_from(number("LOG_MAX_MESSAGE_BYTES", 64 * 1024))
+                .unwrap_or(64 * 1024)
+                .max(1),
             flush_interval: Duration::from_millis(number("LOG_FLUSH_INTERVAL_MS", 100).max(1)),
             file_dir: PathBuf::from(env::var("LOG_FILE_DIR").unwrap_or_else(|_| "logs".to_owned())),
             max_file_bytes: number("LOG_MAX_FILE_MB", 256).max(1) * MB,
@@ -80,6 +85,9 @@ impl Settings {
             retention_bytes: number("LOG_RETENTION_SIZE_MB", 512) * MB,
             delete_batch_bytes: number("LOG_DELETE_BATCH_MB", 100) * MB,
             cleanup_interval: Duration::from_secs(number("LOG_CLEANUP_INTERVAL_SECS", 600).max(1)),
+            max_open_streams: usize::try_from(number("LOG_MAX_OPEN_STREAMS", 64))
+                .unwrap_or(64)
+                .max(1),
         }
     }
 }

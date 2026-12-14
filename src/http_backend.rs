@@ -2,19 +2,23 @@
 //!
 //! Runs on its own thread with a single-threaded Tokio runtime, so a slow or unreachable
 //! endpoint never touches the application's runtime or the file/console writer. Batches are
-//! sent one at a time with bounded retries; what cannot be delivered is counted as failed.
+//! sent one at a time with bounded retries; every batch is reported to the pipeline as
+//! delivered or failed.
 
 use std::collections::HashMap;
 use std::env;
+use std::net::IpAddr;
 use std::sync::mpsc as std_mpsc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use bytes::Bytes;
+use reqwest::Url;
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
-use crate::config::{group, number};
-use crate::pipeline::mark_logger_thread;
+use crate::config::{flag, group, number};
+use crate::pipeline::{mark_logger_thread, record_export};
 
 /// A single log entry queued for HTTP push.
 pub struct HttpLogItem {
@@ -22,6 +26,8 @@ pub struct HttpLogItem {
     pub message: String,
     pub stream: String,
     pub timestamp_ns: i64,
+    /// False for the logger's own reports, which are not part of `LogStats`.
+    pub counted: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -33,7 +39,7 @@ enum Format {
 }
 
 struct Config {
-    endpoint: String,
+    endpoint: Url,
     format: Format,
     batch_size: usize,
     batch_interval: Duration,
@@ -43,7 +49,7 @@ struct Config {
 }
 
 impl Config {
-    fn from_env() -> Self {
+    fn from_env() -> std::io::Result<Self> {
         let format = match env::var("LOG_HTTP_FORMAT")
             .unwrap_or_default()
             .to_lowercase()
@@ -76,9 +82,13 @@ impl Config {
             }
             _ => None,
         };
-        Self {
-            endpoint: env::var("LOG_HTTP_ENDPOINT")
-                .unwrap_or_else(|_| "http://localhost:3100/loki/api/v1/push".into()),
+        let endpoint = env::var("LOG_HTTP_ENDPOINT")
+            .unwrap_or_else(|_| "http://localhost:3100/loki/api/v1/push".into());
+        let endpoint = Url::parse(&endpoint).map_err(|e| {
+            std::io::Error::other(format!("LOG_HTTP_ENDPOINT is not a valid URL: {e}"))
+        })?;
+        Ok(Self {
+            endpoint,
             format,
             batch_size: usize::try_from(number("LOG_HTTP_BATCH_SIZE", 256))
                 .unwrap_or(256)
@@ -93,30 +103,45 @@ impl Config {
             labels,
             job: group(),
             auth,
-        }
+        })
     }
 
     fn sends_credentials_in_clear(&self) -> bool {
-        let plain = self.endpoint.starts_with("http://");
-        let local = ["http://localhost", "http://127.0.0.1", "http://[::1]"]
-            .iter()
-            .any(|p| self.endpoint.starts_with(p));
-        self.auth.is_some() && plain && !local
+        self.auth.is_some() && self.endpoint.scheme() == "http" && !is_loopback(&self.endpoint)
+    }
+}
+
+/// Only these hosts never leave the machine, so plain http cannot expose credentials there.
+fn is_loopback(url: &Url) -> bool {
+    match url.host_str() {
+        Some("localhost") => true,
+        Some(host) => host
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .parse::<IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback()),
+        None => false,
     }
 }
 
 pub struct Exporter {
     items: mpsc::Sender<HttpLogItem>,
-    done: std_mpsc::Receiver<u64>,
+    done: std_mpsc::Receiver<()>,
     thread: JoinHandle<()>,
 }
 
 impl Exporter {
     pub fn start(capacity: usize) -> std::io::Result<Self> {
-        let config = Config::from_env();
+        let config = Config::from_env()?;
         if config.sends_credentials_in_clear() {
+            if !flag("LOG_HTTP_ALLOW_INSECURE_AUTH") {
+                return Err(std::io::Error::other(
+                    "LOG_HTTP_AUTH_* would be sent over plain http to a non-local endpoint; \
+                     use https or set LOG_HTTP_ALLOW_INSECURE_AUTH=true",
+                ));
+            }
             eprintln!(
-                "crypsol_logger: LOG_HTTP_AUTH_* is sent over plain http to a non-local endpoint; use https"
+                "crypsol_logger: LOG_HTTP_ALLOW_INSECURE_AUTH is set; credentials are sent over plain http"
             );
         }
         let client = reqwest::Client::builder()
@@ -130,17 +155,14 @@ impl Exporter {
             .name("crypsol-logger-http".into())
             .spawn(move || {
                 mark_logger_thread();
-                let failed = match tokio::runtime::Builder::new_current_thread()
+                match tokio::runtime::Builder::new_current_thread()
                     .enable_all()
                     .build()
                 {
                     Ok(runtime) => runtime.block_on(run(rx, client, config)),
-                    Err(e) => {
-                        eprintln!("crypsol_logger: cannot start HTTP exporter runtime: {e}");
-                        0
-                    }
-                };
-                let _ = done_tx.send(failed);
+                    Err(e) => eprintln!("crypsol_logger: cannot start HTTP exporter runtime: {e}"),
+                }
+                let _ = done_tx.send(());
             })?;
         Ok(Self {
             items,
@@ -154,28 +176,23 @@ impl Exporter {
         self.items.try_send(item).is_ok()
     }
 
-    /// Closes the queue, lets the exporter flush, and returns how many items failed.
-    pub fn shutdown(self, deadline: Instant) -> u64 {
+    /// Closes the queue and lets the exporter flush until `deadline`.
+    pub fn shutdown(self, deadline: Instant) {
         drop(self.items);
         let remaining = deadline.saturating_duration_since(Instant::now());
         match self.done.recv_timeout(remaining) {
-            Ok(failed) => {
+            Ok(()) => {
                 let _ = self.thread.join();
-                failed
             }
-            Err(_) => {
-                eprintln!(
-                    "crypsol_logger: HTTP exporter did not finish before the shutdown deadline"
-                );
-                0
-            }
+            Err(_) => eprintln!(
+                "crypsol_logger: HTTP exporter did not finish before the shutdown deadline"
+            ),
         }
     }
 }
 
-async fn run(mut rx: mpsc::Receiver<HttpLogItem>, client: reqwest::Client, config: Config) -> u64 {
+async fn run(mut rx: mpsc::Receiver<HttpLogItem>, client: reqwest::Client, config: Config) {
     let mut batch = Vec::with_capacity(config.batch_size);
-    let mut failed = 0u64;
     let mut ticker = tokio::time::interval(config.batch_interval);
     loop {
         tokio::select! {
@@ -183,43 +200,53 @@ async fn run(mut rx: mpsc::Receiver<HttpLogItem>, client: reqwest::Client, confi
                 Some(item) => {
                     batch.push(item);
                     if batch.len() >= config.batch_size {
-                        failed += push(&client, &config, std::mem::take(&mut batch)).await;
+                        push(&client, &config, std::mem::take(&mut batch)).await;
                     }
                 }
                 None => break,
             },
             _ = ticker.tick() => {
                 if !batch.is_empty() {
-                    failed += push(&client, &config, std::mem::take(&mut batch)).await;
+                    push(&client, &config, std::mem::take(&mut batch)).await;
                 }
             }
         }
     }
     if !batch.is_empty() {
-        failed += push(&client, &config, batch).await;
+        push(&client, &config, batch).await;
     }
-    failed
 }
 
-/// Sends one batch with up to three attempts. Returns the number of items that failed.
-async fn push(client: &reqwest::Client, config: &Config, items: Vec<HttpLogItem>) -> u64 {
+/// Sends one batch and reports its counted lines as delivered or failed.
+async fn push(client: &reqwest::Client, config: &Config, items: Vec<HttpLogItem>) {
+    let counted = items.iter().filter(|item| item.counted).count() as u64;
+    if deliver(client, config, &items).await {
+        record_export(counted, 0);
+    } else {
+        record_export(0, counted);
+    }
+}
+
+/// Up to three attempts; the body is built once and shared between them.
+async fn deliver(client: &reqwest::Client, config: &Config, items: &[HttpLogItem]) -> bool {
     let (body, content_type) = match config.format {
-        Format::Loki => (format_loki(&items, config), "application/json"),
-        Format::Json => (format_json(&items, config), "application/json"),
-        Format::Ndjson => (format_ndjson(&items, config, false), "application/x-ndjson"),
-        Format::ElasticBulk => (format_ndjson(&items, config, true), "application/x-ndjson"),
+        Format::Loki => (format_loki(items, config), "application/json"),
+        Format::Json => (format_json(items, config), "application/json"),
+        Format::Ndjson => (format_ndjson(items, config, false), "application/x-ndjson"),
+        Format::ElasticBulk => (format_ndjson(items, config, true), "application/x-ndjson"),
     };
+    let body = Bytes::from(body);
     let mut delay = Duration::from_millis(200);
     for attempt in 1..=3 {
         let mut request = client
-            .post(&config.endpoint)
+            .post(config.endpoint.clone())
             .header("Content-Type", content_type)
             .body(body.clone());
         if let Some(auth) = &config.auth {
             request = request.header("Authorization", auth);
         }
         let retryable = match request.send().await {
-            Ok(response) if response.status().is_success() => return 0,
+            Ok(response) if response.status().is_success() => return true,
             Ok(response) => {
                 let status = response.status();
                 // Only the status is reported: response bodies can echo credentials or URLs.
@@ -240,7 +267,7 @@ async fn push(client: &reqwest::Client, config: &Config, items: Vec<HttpLogItem>
         tokio::time::sleep(delay).await;
         delay *= 4;
     }
-    items.len() as u64
+    false
 }
 
 fn common_fields(item: &HttpLogItem, config: &Config) -> serde_json::Map<String, Value> {
@@ -320,7 +347,7 @@ mod tests {
 
     fn config(format: Format) -> Config {
         Config {
-            endpoint: "https://logs.example".into(),
+            endpoint: Url::parse("https://logs.example").expect("url"),
             format,
             batch_size: 10,
             batch_interval: Duration::from_secs(1),
@@ -336,6 +363,7 @@ mod tests {
             message: msg.into(),
             stream: "Informational_Responses".into(),
             timestamp_ns: ts,
+            counted: true,
         }
     }
 
@@ -375,11 +403,21 @@ mod tests {
     fn detects_credentials_over_plain_http() {
         let mut c = config(Format::Loki);
         c.auth = Some("Basic x".into());
-        c.endpoint = "http://loki.internal:3100".into();
-        assert!(c.sends_credentials_in_clear());
-        c.endpoint = "http://localhost:3100".into();
-        assert!(!c.sends_credentials_in_clear());
-        c.endpoint = "https://loki.internal".into();
-        assert!(!c.sends_credentials_in_clear());
+        let clear = |c: &mut Config, endpoint: &str| {
+            c.endpoint = Url::parse(endpoint).expect("url");
+            c.sends_credentials_in_clear()
+        };
+        assert!(clear(&mut c, "http://loki.internal:3100"));
+        assert!(clear(&mut c, "http://localhost.example.com:3100"));
+        assert!(clear(&mut c, "http://127.0.0.1.example.com"));
+        assert!(clear(&mut c, "http://[::2]:3100"));
+        assert!(!clear(&mut c, "http://localhost:3100"));
+        assert!(!clear(&mut c, "http://LOCALHOST:3100"));
+        assert!(!clear(&mut c, "http://127.0.0.1:3100"));
+        assert!(!clear(&mut c, "http://127.8.9.10"));
+        assert!(!clear(&mut c, "http://[::1]:3100"));
+        assert!(!clear(&mut c, "https://loki.internal"));
+        c.auth = None;
+        assert!(!clear(&mut c, "http://loki.internal:3100"));
     }
 }

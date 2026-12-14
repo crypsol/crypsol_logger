@@ -57,7 +57,7 @@ macro_rules! __crypsol_kv {
 macro_rules! log {
     ($level:expr, $fmt:literal $(, $fmtarg:expr)* ; $($fields:tt)+) => {{
         let level: $crate::Level = $level;
-        if $crate::logs::is_level_enabled(level, module_path!()) && $crate::logs::__has_capacity() {
+        if $crate::logs::is_level_enabled(level, module_path!()) && $crate::logs::__has_capacity(level) {
             let message_str = format!($fmt $(, $fmtarg)*);
             let mut fields = $crate::serde_json::Map::new();
             $crate::__crypsol_kv!(fields; $($fields)+);
@@ -66,8 +66,8 @@ macro_rules! log {
     }};
     ($level:expr, $($arg:tt)+) => {{
         let level: $crate::Level = $level;
-        if $crate::logs::is_level_enabled(level, module_path!()) && $crate::logs::__has_capacity() {
-            $crate::logs::__submit(level, None, format!($($arg)+), file!(), line!());
+        if $crate::logs::is_level_enabled(level, module_path!()) && $crate::logs::__has_capacity(level) {
+            $crate::logs::__submit(level, None, $crate::logs::__escape_plain(format!($($arg)+)), file!(), line!());
         }
     }};
 }
@@ -81,7 +81,7 @@ macro_rules! log {
 macro_rules! log_custom {
     ($level:expr, $log_stream:expr, $fmt:literal $(, $fmtarg:expr)* ; $($fields:tt)+) => {{
         let level: $crate::Level = $level;
-        if $crate::logs::is_level_enabled(level, module_path!()) && $crate::logs::__has_capacity() {
+        if $crate::logs::is_level_enabled(level, module_path!()) && $crate::logs::__has_capacity(level) {
             let message_str = format!($fmt $(, $fmtarg)*);
             let mut fields = $crate::serde_json::Map::new();
             $crate::__crypsol_kv!(fields; $($fields)+);
@@ -90,8 +90,8 @@ macro_rules! log_custom {
     }};
     ($level:expr, $log_stream:expr, $($arg:tt)+) => {{
         let level: $crate::Level = $level;
-        if $crate::logs::is_level_enabled(level, module_path!()) && $crate::logs::__has_capacity() {
-            $crate::logs::__submit(level, Some($log_stream.to_string()), format!($($arg)+), file!(), line!());
+        if $crate::logs::is_level_enabled(level, module_path!()) && $crate::logs::__has_capacity(level) {
+            $crate::logs::__submit(level, Some($log_stream.to_string()), $crate::logs::__escape_plain(format!($($arg)+)), file!(), line!());
         }
     }};
 }

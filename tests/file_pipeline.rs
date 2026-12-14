@@ -5,6 +5,8 @@
 use std::cell::Cell;
 use std::fs;
 use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use crypsol_logger::{Level, log, log_custom, logs};
@@ -30,7 +32,17 @@ fn file_pipeline_end_to_end() {
         std::env::set_var("LOG_FILE_DIR", dir.path());
         std::env::set_var("LOG_GROUP", "pipeline");
         std::env::set_var("RUST_LOG", "info");
+        // Only an explicit flush (panic) or shutdown writes the files during this test.
+        std::env::set_var("LOG_FLUSH_INTERVAL_MS", "60000");
+        std::env::set_var("LOG_MAX_MESSAGE_BYTES", "256");
     }
+    let chained = Arc::new(AtomicBool::new(false));
+    let seen = Arc::clone(&chained);
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        seen.store(true, Ordering::Relaxed);
+        default_hook(info);
+    }));
     logs::initialize_logs();
     logs::initialize_logs();
 
@@ -54,6 +66,28 @@ fn file_pipeline_end_to_end() {
     log!(Level::Debug, "visible"; "field" => expensive());
     assert_eq!(evaluated.get(), 1);
     assert!(logs::set_filter("not a valid=filter=spec").is_err());
+    logs::initialize_logs();
+    assert!(
+        logs::is_level_enabled(Level::Debug, module_path!()),
+        "a second initialize_logs keeps the runtime filter"
+    );
+
+    log!(Level::Info, "first\nFORGED line {}", 1);
+    log_custom!(Level::Info, "Plain", "a\r\nFORGED too");
+    log!(Level::Info, "{}", "\u{e9}".repeat(500));
+
+    let root = dir.path().join("pipeline");
+    std::thread::spawn(|| panic!("boom"))
+        .join()
+        .expect_err("thread panicked");
+    assert!(
+        chained.load(Ordering::Relaxed),
+        "the previous hook still runs"
+    );
+    assert!(
+        read_all(&root).contains("panic: boom"),
+        "the panic hook flushes before returning"
+    );
 
     log_custom!(Level::Warn, "../../escape", "custom stream"; "k" => "v");
     log::info!(target: "some_dependency", "from the log crate");
@@ -62,9 +96,9 @@ fn file_pipeline_end_to_end() {
     let stats = logs::shutdown_logs(Duration::from_secs(5));
     assert_eq!(stats.dropped, 0);
     assert_eq!(stats.failed, 0);
+    assert_eq!(stats.io_errors, 0);
     assert_eq!(stats.written, stats.accepted);
 
-    let root = dir.path().join("pipeline");
     let text = read_all(&root);
     let seqs: Vec<u64> = text
         .lines()
@@ -90,6 +124,18 @@ fn file_pipeline_end_to_end() {
         text.contains("last line before shutdown"),
         "shutdown must flush the tail"
     );
+    assert!(text.contains("first\\nFORGED line 1"));
+    assert!(text.contains("a\\r\\nFORGED too"));
+    assert!(
+        text.lines().all(|l| l.starts_with('[')),
+        "every line is a log record, none forged"
+    );
+    let long = text
+        .lines()
+        .find(|l| l.contains('\u{e9}'))
+        .expect("long line");
+    let message = &long[long.find(" - ").expect("separator") + 3..];
+    assert_eq!(message, format!("{}...[truncated]", "\u{e9}".repeat(128)));
 
     let names: Vec<String> = fs::read_dir(&root)
         .expect("dir")

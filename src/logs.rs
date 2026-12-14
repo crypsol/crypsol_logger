@@ -14,6 +14,9 @@ pub use crate::pipeline::LogStats;
 
 static SETTINGS: OnceLock<Settings> = OnceLock::new();
 
+// Bounds how long a panicking thread waits for its record to reach the backend.
+const PANIC_FLUSH_TIMEOUT: Duration = Duration::from_millis(200);
+
 fn backend() -> Backend {
     SETTINGS
         .get()
@@ -52,19 +55,21 @@ pub fn is_level_enabled(level: Level, target: &str) -> bool {
 
 /// Starts the logger: reads settings once, installs the `RUST_LOG` filter, starts the writer
 /// thread, routes `log` crate records from dependencies through the same pipeline, and installs
-/// a panic hook. Calling it again is harmless. No Tokio runtime is required.
+/// a panic hook that chains to the previous one. Calling it again is harmless and keeps a
+/// filter set with [`set_filter`]. No Tokio runtime is required.
 pub fn initialize_logs() {
     let settings = SETTINGS.get_or_init(Settings::from_env).clone();
-    filter::install_from_env();
     if !pipeline::start(settings) {
         return;
     }
+    filter::install_from_env();
     // Fails only if the application installed another `log` backend; ours still serves log!.
     let _ = log::set_logger(&BRIDGE);
     install_panic_hook();
 }
 
-/// Writes everything still queued and stops the writer, waiting at most `timeout`.
+/// Writes everything still queued and stops the writer, waiting at most `timeout` plus 50 ms
+/// to settle the counters. Lines not written or delivered by then count as `failed`.
 /// Call once at the very end of `main`, after the server and background tasks stopped.
 pub fn shutdown_logs(timeout: Duration) -> LogStats {
     pipeline::shutdown(timeout)
@@ -76,15 +81,26 @@ pub fn set_filter(spec: &str) -> Result<(), String> {
     filter::set(spec)
 }
 
-/// Counters for monitoring: accepted, written, dropped (queue full) and failed (backend).
+/// Counters for monitoring; see [`LogStats`] for the exact meaning of each.
 pub fn stats() -> LogStats {
     pipeline::stats()
 }
 
 #[doc(hidden)]
 #[inline]
-pub fn __has_capacity() -> bool {
-    pipeline::has_capacity()
+pub fn __has_capacity(level: Level) -> bool {
+    pipeline::has_capacity(level)
+}
+
+/// Plain messages are written as they are, so a newline in user input could forge extra log
+/// lines; `\r` and `\n` become the two characters `\\r` and `\\n`.
+#[doc(hidden)]
+pub fn __escape_plain(message: String) -> String {
+    if message.contains(['\r', '\n']) {
+        message.replace('\r', "\\r").replace('\n', "\\n")
+    } else {
+        message
+    }
 }
 
 #[doc(hidden)]
@@ -210,7 +226,7 @@ impl Log for Bridge {
         // feed back into the exporter.
         if pipeline::is_logger_thread()
             || !self.enabled(record.metadata())
-            || !pipeline::has_capacity()
+            || !pipeline::has_capacity(record.level())
         {
             return;
         }
@@ -232,20 +248,23 @@ impl Log for Bridge {
     fn flush(&self) {}
 }
 
+/// Logs the panic and waits briefly for it to be written, because the process may exit right
+/// after the hook. The previous hook (by default the stderr message and backtrace) runs next.
 fn install_panic_hook() {
-    std::panic::set_hook(Box::new(|info| {
-        let location = info.location().map_or_else(
-            || "unknown location".to_owned(),
-            |l| format!("{}:{}", l.file(), l.line()),
-        );
-        let payload = info
-            .payload()
-            .downcast_ref::<&str>()
-            .map(|s| (*s).to_owned())
-            .or_else(|| info.payload().downcast_ref::<String>().cloned())
-            .unwrap_or_else(|| "non-string panic payload".to_owned());
-        eprintln!("PANIC at {location}: {payload}");
+    let previous = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        // On a logger thread the writer may be the one panicking; waiting could deadlock.
         if !pipeline::is_logger_thread() {
+            let location = info.location().map_or_else(
+                || "unknown location".to_owned(),
+                |l| format!("{}:{}", l.file(), l.line()),
+            );
+            let payload = info
+                .payload()
+                .downcast_ref::<&str>()
+                .copied()
+                .or_else(|| info.payload().downcast_ref::<String>().map(String::as_str))
+                .unwrap_or("non-string panic payload");
             let mut fields = serde_json::Map::new();
             fields.insert("location".into(), serde_json::Value::String(location));
             pipeline::submit(
@@ -255,6 +274,8 @@ fn install_panic_hook() {
                 file!(),
                 line!(),
             );
+            pipeline::flush(PANIC_FLUSH_TIMEOUT);
         }
+        previous(info);
     }));
 }

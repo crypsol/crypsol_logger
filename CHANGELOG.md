@@ -2,6 +2,55 @@
 
 All notable changes to `crypsol_logger` will be documented in this file.
 
+## [0.4.1] - 2026-12-13
+
+### Changed
+- `LogStats.written` counts lines delivered by the HTTP/CloudWatch endpoint, reported back by
+  the exporter, instead of lines handed to the exporter. Lines still undelivered when the
+  `shutdown_logs` deadline passes, and lines still queued at that point, count as `failed`
+  (exporters used to report 0 failures when they missed the deadline). `shutdown_logs` waits up
+  to 50 ms past its timeout for these counters to settle.
+- Info, Debug and Trace lines are refused once the queue is 90% full; Warn and Error may use the
+  whole queue.
+- The panic hook chains to the previously installed hook (by default Rust's message and
+  backtrace) instead of replacing it, and no longer prints its own `PANIC at` line. After
+  queueing the panic record it asks the writer to flush and waits up to 200 ms (usually under
+  50 ms), except on the logger's own threads. This also applies to panics that are later caught,
+  for example in Tokio tasks.
+- `shutdown_logs` retries its request while the control queue is full, and after the writer
+  exits counts every accepted line that was neither written nor failed as failed.
+- Console flush failures count as `io_errors`. Setting `LOG_HTTP_ALLOW_INSECURE_AUTH=true` prints
+  a warning when credentials go over plain http.
+- Basic auth over plain `http` to a host other than `localhost`, `127.0.0.0/8` or `::1` stops
+  the HTTP exporter from starting (logs go to the console, with the reason on stderr) unless
+  `LOG_HTTP_ALLOW_INSECURE_AUTH=true`. The host is taken from the parsed URL; an invalid
+  `LOG_HTTP_ENDPOINT` also falls back to the console.
+- The writer checks for flush/shutdown requests at least every 50 ms, also with a long
+  `LOG_FLUSH_INTERVAL_MS`.
+- HTTP request bodies are built once per batch as `bytes::Bytes`; retries no longer copy them
+  (`bytes` is a new dependency of the `http` feature).
+
+### Added
+- `LogStats.io_errors`: failed console/file writes, rotations, flushes (including the final
+  flush) and retention runs. The rate-limited stderr message is kept.
+- `LOG_MAX_MESSAGE_BYTES` (default 65536): longer messages, including panic messages, are cut on
+  a character boundary before queueing and end with `...[truncated]`. A cut structured line is
+  not valid JSON.
+- `LOG_MAX_OPEN_STREAMS` (default 64): above this many open stream files the least recently
+  used one is flushed and closed; it is reopened in append mode on its next line.
+- `LOG_HTTP_ALLOW_INSECURE_AUTH` (default false).
+
+### Fixed
+- Plain `log!` / `log_custom!` messages containing carriage returns or newlines could forge
+  extra log lines; these are now written as the two characters `\r` and `\n`.
+- A second `initialize_logs()` reset a filter set with `set_filter` back to `RUST_LOG`.
+- File flush stopped at the first failing stream; it now flushes every stream and returns the
+  first error.
+- Retention could delete files that another process sharing `LOG_FILE_DIR`/`LOG_GROUP` was still
+  writing; files modified within the last 10 minutes are never deleted.
+- CloudWatch: after a log group or stream was deleted externally every put failed until restart;
+  a `ResourceNotFoundException` now clears the cached group/stream so the next batch recreates it.
+
 ## [0.4.0] - 2026-12-13
 
 ### Changed

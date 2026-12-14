@@ -64,4 +64,5 @@ fn pushes_batches_to_http_endpoint() {
 
     let stats = logs::shutdown_logs(Duration::from_secs(5));
     assert_eq!(stats.failed, 0, "{stats:?}");
+    assert_eq!(stats.written, stats.accepted, "{stats:?}");
 }

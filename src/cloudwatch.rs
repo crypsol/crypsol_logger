@@ -18,18 +18,27 @@ use aws_sdk_cloudwatchlogs::{Client, error::SdkError};
 use tokio::sync::mpsc;
 
 use crate::config::number;
-use crate::pipeline::mark_logger_thread;
+use crate::pipeline::{mark_logger_thread, record_export};
 
 pub struct CloudWatchItem {
     pub stream: String,
     pub message: String,
     pub timestamp_ms: i64,
+    /// False for the logger's own reports, which are not part of `LogStats`.
+    pub counted: bool,
 }
 
 pub struct Exporter {
     items: mpsc::Sender<CloudWatchItem>,
-    done: std_mpsc::Receiver<u64>,
+    done: std_mpsc::Receiver<()>,
     thread: JoinHandle<()>,
+}
+
+/// One stream's pending events and how many of them count in `LogStats`.
+#[derive(Default)]
+struct Batch {
+    events: Vec<InputLogEvent>,
+    counted: u64,
 }
 
 impl Exporter {
@@ -69,7 +78,7 @@ impl Exporter {
             .name("crypsol-logger-cloudwatch".into())
             .spawn(move || {
                 mark_logger_thread();
-                let failed = match tokio::runtime::Builder::new_current_thread()
+                match tokio::runtime::Builder::new_current_thread()
                     .enable_all()
                     .build()
                 {
@@ -85,10 +94,9 @@ impl Exporter {
                     ),
                     Err(e) => {
                         eprintln!("crypsol_logger: cannot start CloudWatch exporter runtime: {e}");
-                        0
                     }
-                };
-                let _ = done_tx.send(failed);
+                }
+                let _ = done_tx.send(());
             })?;
         Ok(Self {
             items,
@@ -101,22 +109,19 @@ impl Exporter {
         self.items.try_send(item).is_ok()
     }
 
-    pub fn shutdown(self, deadline: Instant) -> u64 {
+    /// Closes the queue and lets the exporter flush until `deadline`.
+    pub fn shutdown(self, deadline: Instant) {
         drop(self.items);
         match self
             .done
             .recv_timeout(deadline.saturating_duration_since(Instant::now()))
         {
-            Ok(failed) => {
+            Ok(()) => {
                 let _ = self.thread.join();
-                failed
             }
-            Err(_) => {
-                eprintln!(
-                    "crypsol_logger: CloudWatch exporter did not finish before the shutdown deadline"
-                );
-                0
-            }
+            Err(_) => eprintln!(
+                "crypsol_logger: CloudWatch exporter did not finish before the shutdown deadline"
+            ),
         }
     }
 }
@@ -135,10 +140,9 @@ impl State {
         mut rx: mpsc::Receiver<CloudWatchItem>,
         batch_size: usize,
         interval: Duration,
-    ) -> u64 {
-        let mut batches: HashMap<String, Vec<InputLogEvent>> = HashMap::new();
+    ) {
+        let mut batches: HashMap<String, Batch> = HashMap::new();
         let mut pending = 0usize;
-        let mut failed = 0u64;
         let mut ticker = tokio::time::interval(interval);
         loop {
             tokio::select! {
@@ -146,62 +150,73 @@ impl State {
                     Some(item) => {
                         match InputLogEvent::builder().message(item.message).timestamp(item.timestamp_ms).build() {
                             Ok(event) => {
-                                batches.entry(item.stream).or_default().push(event);
+                                let batch = batches.entry(item.stream).or_default();
+                                batch.events.push(event);
+                                batch.counted += u64::from(item.counted);
                                 pending += 1;
                             }
-                            Err(_) => failed += 1,
+                            Err(_) => record_export(0, u64::from(item.counted)),
                         }
                         if pending >= batch_size {
-                            failed += self.flush_all(&mut batches).await;
+                            self.flush_all(&mut batches).await;
                             pending = 0;
                         }
                     }
                     None => break,
                 },
                 _ = ticker.tick() => {
-                    failed += self.flush_all(&mut batches).await;
+                    self.flush_all(&mut batches).await;
                     pending = 0;
                 }
             }
         }
-        failed + self.flush_all(&mut batches).await
+        self.flush_all(&mut batches).await;
     }
 
-    async fn flush_all(&mut self, batches: &mut HashMap<String, Vec<InputLogEvent>>) -> u64 {
-        let mut failed = 0;
-        for (stream, mut events) in batches.drain() {
-            if events.is_empty() {
+    async fn flush_all(&mut self, batches: &mut HashMap<String, Batch>) {
+        for (stream, mut batch) in batches.drain() {
+            if batch.events.is_empty() {
                 continue;
             }
-            events.sort_by_key(InputLogEvent::timestamp);
-            let count = events.len() as u64;
-            if let Err(e) = self.put(&stream, events).await {
-                eprintln!("crypsol_logger: CloudWatch put failed for stream {stream}: {e}");
-                failed += count;
+            batch.events.sort_by_key(InputLogEvent::timestamp);
+            match self.put(&stream, batch.events).await {
+                Ok(()) => record_export(batch.counted, 0),
+                Err(e) => {
+                    eprintln!("crypsol_logger: CloudWatch put failed for stream {stream}: {e}");
+                    record_export(0, batch.counted);
+                }
             }
         }
-        failed
     }
 
     async fn put(&mut self, stream: &str, events: Vec<InputLogEvent>) -> Result<(), String> {
         self.ensure_stream(stream).await?;
         let token = self.tokens.get(stream).cloned().flatten();
-        match self.put_once(stream, token, events.clone()).await {
+        let result = match self.put_once(stream, token, events.clone()).await {
+            Err(e) if matches!(e.as_ref(), SdkError::ServiceError(se) if matches!(se.err(), PutLogEventsError::InvalidSequenceTokenException(_))) =>
+            {
+                let fresh = self.latest_token(stream).await;
+                self.put_once(stream, fresh, events).await
+            }
+            other => other,
+        };
+        match result {
             Ok(next) => {
                 self.tokens.insert(stream.to_owned(), next);
                 Ok(())
             }
-            Err(e) if matches!(e.as_ref(), SdkError::ServiceError(se) if matches!(se.err(), PutLogEventsError::InvalidSequenceTokenException(_))) =>
-            {
-                let fresh = self.latest_token(stream).await;
-                let next = self
-                    .put_once(stream, fresh, events)
-                    .await
-                    .map_err(|e| format!("{e:?}"))?;
-                self.tokens.insert(stream.to_owned(), next);
-                Ok(())
+            Err(e) => {
+                if e.as_service_error()
+                    .is_some_and(PutLogEventsError::is_resource_not_found_exception)
+                {
+                    // Deleted outside this process: forget it so the next batch recreates it
+                    // instead of failing until restart.
+                    self.groups.remove(&self.group);
+                    self.streams.remove(stream);
+                    self.tokens.remove(stream);
+                }
+                Err(format!("{e:?}"))
             }
-            Err(e) => Err(format!("{e:?}")),
         }
     }
 
